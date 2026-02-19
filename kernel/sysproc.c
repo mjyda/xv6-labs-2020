@@ -6,6 +6,21 @@
 #include "memlayout.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "sysinfo.h"
+
+uint64
+sys_sysinfo( ){
+  struct sysinfo info;
+  kama_freebytes(&info.freemem);//获取空闲内存大小
+  kama_procnum(&info.nproc);//获取进程数量
+
+  uint64 addr;
+  argaddr(0,&addr);
+  //从内核空间拷贝到用户空间
+  if(copyout(myproc()->pagetable, addr, (char *)&info, sizeof(info)) < 0)
+    return -1;
+  return 0;
+}
 
 uint64
 sys_exit(void)
@@ -94,4 +109,14 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+uint64
+sys_trace(void){
+
+  int mask;
+  if(argint(0,&mask)<0)
+  return -1;
+  myproc()->kama_syscall_trace=mask;//设置当前进程的系统调用跟踪掩码
+  return 0;
 }
