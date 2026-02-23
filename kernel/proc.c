@@ -25,23 +25,25 @@ extern char trampoline[]; // trampoline.S
 void
 procinit(void)
 {
-  struct proc *p;
-  
-  initlock(&pid_lock, "nextpid");
-  for(p = proc; p < &proc[NPROC]; p++) {
-      initlock(&p->lock, "proc");
+    struct proc *p;
+    
+    initlock(&pid_lock, "nextpid");
+    for(p = proc; p < &proc[NPROC]; p++) {
+        initlock(&p->lock, "proc");
 
-      // Allocate a page for the process's kernel stack.
-      // Map it high in memory, followed by an invalid
-      // guard page.
-      char *pa = kalloc();
-      if(pa == 0)
-        panic("kalloc");
-      uint64 va = KSTACK((int) (p - proc));
-      kvmmap(va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
-      p->kstack = va;
-  }
-  kvminithart();
+        // Allocate a page for the process's kernel stack.
+        // Map it high in memory, followed by an invalid
+        // guard page.
+        //   char *pa = kalloc();
+        //   if(pa == 0)
+        //     panic("kalloc");
+        //   uint64 va = KSTACK((int) (p - proc));
+        //   kvmmap(va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
+        //   p->kstack = va;
+
+        // 注释掉了上面的代码（为所有进程预分配内核栈的代码），变为创建进程的时候再创建内核栈
+    }
+    kvminithart();
 }
 
 // Must be called with interrupts disabled,
@@ -113,21 +115,32 @@ found:
     return 0;
   }
 
-  // An empty user page table.
-  p->pagetable = proc_pagetable(p);
-  if(p->pagetable == 0){
-    freeproc(p);
-    release(&p->lock);
-    return 0;
-  }
+ // An empty user page table.
+    p->pagetable = proc_pagetable(p);
+    if(p->pagetable == 0){
+        freeproc(p);
+        release(&p->lock);
+        return 0;
+    }
 
-  // Set up new context to start executing at forkret,
-  // which returns to user space.
-  memset(&p->context, 0, sizeof(p->context));
-  p->context.ra = (uint64)forkret;
-  p->context.sp = p->kstack + PGSIZE;
+    // 为新进程创建独立的内核页表，并将内核所需要的各种映射添加到新页表上
+    p->kama_kernelpgtbl = kama_kvminit_newpgtbl();
 
-  return p;
+    // 分配一个物理页，作为新进程的内核栈使用
+    char* pa = kalloc();
+    if (pa == 0)
+        panic("kallo");
+    uint64 va = KSTACK((int)0);     // 将内核栈映射到固定的逻辑地址上
+    kvmmap(p->kama_kernelpgtbl, va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
+    p->kstack = va;     // 记录内核栈的虚拟地址
+
+    // Set up new context to start executing at forkret,
+    // which returns to user space.
+    memset(&p->context, 0, sizeof(p->context));
+    p->context.ra = (uint64)forkret;
+    p->context.sp = p->kstack + PGSIZE;
+
+    return p;
 }
 
 // free a proc structure and the data hanging from it,
@@ -136,20 +149,32 @@ found:
 static void
 freeproc(struct proc *p)
 {
-  if(p->trapframe)
-    kfree((void*)p->trapframe);
-  p->trapframe = 0;
-  if(p->pagetable)
-    proc_freepagetable(p->pagetable, p->sz);
-  p->pagetable = 0;
-  p->sz = 0;
-  p->pid = 0;
-  p->parent = 0;
-  p->name[0] = 0;
-  p->chan = 0;
-  p->killed = 0;
-  p->xstate = 0;
-  p->state = UNUSED;
+    if(p->trapframe)
+        kfree((void*)p->trapframe);
+    p->trapframe = 0;
+    if(p->pagetable)
+        proc_freepagetable(p->pagetable, p->sz);
+    p->pagetable = 0;
+    p->sz = 0;
+    p->pid = 0;
+    p->parent = 0;
+    p->name[0] = 0;
+    p->chan = 0;
+    p->killed = 0;
+    p->xstate = 0;
+
+    // 释放进程的内核栈
+    void* kstack_pa = (void*)kvmpa(p->kama_kernelpgtbl, p->kstack);
+    kfree(kstack_pa);
+    p->kstack = 0;
+
+    // 不能使用 proc_freepagetable释放页表，因为其不仅会释放页表本身，还会把页表内所有的叶节点对应的物理页也释放掉。
+    // 这会导致内核运行所需要的关键物理页被释放，造成内核崩溃。
+    
+    // 递归释放进程独享的页表，释放页表本身所占用的空间，但不释放页表指向的物理页
+    kama_kvm_free_kernelpgtbl(p->kama_kernelpgtbl);
+    p->kama_kernelpgtbl = 0;
+    p->state = UNUSED;
 }
 
 // Create a user page table for a given process,
@@ -220,6 +245,8 @@ userinit(void)
   // and data into it.
   uvminit(p->pagetable, initcode, sizeof(initcode));
   p->sz = PGSIZE;
+  // 同步程序内存映射到进程内核页表中
+  kama_kvmcopymappings(p->pagetable, p->kama_kernelpgtbl, 0, p->sz);    
 
   // prepare for the very first "return" from kernel to user.
   p->trapframe->epc = 0;      // user program counter
@@ -235,6 +262,24 @@ userinit(void)
 
 // Grow or shrink user memory by n bytes.
 // Return 0 on success, -1 on failure.
+// int
+// growproc(int n)
+// {
+//   uint sz;
+//   struct proc *p = myproc();
+
+//   sz = p->sz;
+//   if(n > 0){
+//     if((sz = uvmalloc(p->pagetable, sz, sz + n)) == 0) {
+//       return -1;
+//     }
+//   } else if(n < 0){
+//     sz = uvmdealloc(p->pagetable, sz, sz + n);
+//   }
+//   p->sz = sz;
+//   return 0;
+// }
+
 int
 growproc(int n)
 {
@@ -242,12 +287,22 @@ growproc(int n)
   struct proc *p = myproc();
 
   sz = p->sz;
-  if(n > 0){
-    if((sz = uvmalloc(p->pagetable, sz, sz + n)) == 0) {
-      return -1;
-    }
-  } else if(n < 0){
-    sz = uvmdealloc(p->pagetable, sz, sz + n);
+  if (n > 0) {
+      uint64 newsz;
+      if ((newsz = uvmalloc(p->pagetable, sz, sz + n)) == 0)
+          return -1;
+
+      // 内核页表中的映射同步扩大
+      if (kama_kvmcopymappings(p->pagetable, p->kama_kernelpgtbl, sz, n) != 0) {
+          uvmdealloc(p->pagetable, newsz, sz);
+          return -1;
+      }
+      sz = newsz;
+  }
+  else if (n < 0) {
+      uvmdealloc(p->pagetable, sz, sz + n);
+      // 内核页表中的映射同步缩小
+      sz = kama_kvmdealloc(p->kama_kernelpgtbl, sz, sz + n);
   }
   p->sz = sz;
   return 0;
@@ -268,7 +323,8 @@ fork(void)
   }
 
   // Copy user memory from parent to child.
-  if(uvmcopy(p->pagetable, np->pagetable, p->sz) < 0){
+  if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0 || 
+      kama_kvmcopymappings(np->pagetable, np->kama_kernelpgtbl, 0, p->sz) < 0) {
     freeproc(np);
     release(&np->lock);
     return -1;
@@ -473,7 +529,16 @@ scheduler(void)
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+
+        // 切换到进程独立的内核页表
+        w_satp(MAKE_SATP(p->kama_kernelpgtbl));
+        sfence_vma();       // 清除快表缓存，刷新TLB缓存，以确保地址转换表的更改生效
+
+         // 调度，执行进程
         swtch(&c->context, &p->context);
+
+        // 切换回全局内核页表
+        kvminithart();
 
         // Process is done running for now.
         // It should have changed its p->state before coming back.
