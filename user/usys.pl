@@ -36,3 +36,6 @@ entry("getpid");
 entry("sbrk");
 entry("sleep");
 entry("uptime");
+#实现跳转代码
+entry("sigalarm");
+entry("sigreturn");
