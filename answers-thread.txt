@@ -1,0 +1,44 @@
+1. Sequence of events leading to missing keys with 2 threads:
+
+Thread 1 wants to put key=10 (belongs to bucket 0)
+Thread 1 checks bucket 0, finds it empty
+Scheduler switches to Thread 2
+Thread 2 wants to put key=20 (also belongs to bucket 0)
+Thread 2 checks bucket 0, still empty
+Thread 2 inserts key=20 successfully
+Scheduler switches back to Thread 1
+Thread 1 inserts key=10, overwriting key=20
+Result: key=20 is lost
+
+This race condition occurs because both threads check the bucket
+and find it empty before either one actually inserts their key.
+The two insert operations happen sequentially, with the second
+overwriting the first.
+
+2. How we fixed it:
+
+We implemented per-bucket locking to protect concurrent access:
+
+a) Added a lock array: pthread_mutex_t locks[NBUCKET];
+
+b) In main(), initialized each lock:
+   for(int i = 0; i < NBUCKET; i++)
+       pthread_mutex_init(&locks[i], NULL);
+
+c) Modified put() function to lock the specific bucket:
+   int i = key % NBUCKET;
+   pthread_mutex_lock(&locks[i]);
+   // insertion code here
+   pthread_mutex_unlock(&locks[i]);
+
+This solution ensures that only one thread can modify a bucket
+at any given time. When thread 1 locks bucket 0, thread 2 must
+wait until the lock is released before it can insert into the
+same bucket. This prevents the race condition where two threads
+try to insert into the same bucket simultaneously.
+
+The per-bucket approach is efficient because different buckets
+can still be modified concurrently by different threads, allowing
+good parallel performance while maintaining correctness.
+
+
